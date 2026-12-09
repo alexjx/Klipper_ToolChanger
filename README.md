@@ -159,6 +159,12 @@ This command can be used without any additional parameters. Without parameters i
   * `TOOL` - Tool number, optional. If this parameter is not provided, the current tool is used.
   * `X` / `Y` / `Z` - Set the X/Y/Z offset position
   * `X_ADJUST` /`Y_ADJUST` / `Z_ADJUST` - Adjust the X/Y/Z offset position incramentally  
+* `KTCC_ALIGN_TOOLS PROBE_POINT=<x>,<y>` measures XYZ offsets for all configured tools. Home all axes before running it.
+  * `TOOLS` selects a comma-separated list of tool numbers. Omit it to align all tools.
+  * `SAMPLES` sets the number of slow measurements per probe face while the tool stays mounted. The default is 3. Z always uses at least 3 measurements. Use 2 or more to check XY repeatability.
+  * `TOLERANCE` sets the maximum difference between the highest and lowest readings for Z and for each of the four XY faces, in mm. The default is 0.02 mm. An out-of-tolerance Z batch skips XY probing on that attempt.
+  * `RETRIES` sets the maximum number of attempts per tool, including the first. The default is 3. Each attempt homes Z and mounts the tool again.
+  * `SAVE=1` persists the accepted offsets. By default the command applies them for the current session.
 * `SET_PURGE_ON_TOOLCHANGE` - Sets a global variable that can disable all purging (can be used in macros) when loading/unloading. For example when doing a TAMV/ZTATP tool alignement.
 * `SAVE_POSITION` - Sets the Restore type and saves specified position for the toolhead. This command is usually used inside the custom g-code of the slicer software. The restore_position_on_toolchange_type will be changed to reflect the passed parameters.
   * X= X position to save, optional but Y must be specifie or this will be ignored.

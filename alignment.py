@@ -4,6 +4,7 @@ import re
 
 from contextlib import contextmanager
 from collections import namedtuple
+from statistics import fmean
 
 DEFAULT_X_OFFSET = 0.0
 DEFAULT_Y_OFFSET = -39.0
@@ -16,9 +17,13 @@ FAST_MOVE_SPEED_XY = 300.0
 FAST_MOVE_SPEED_Z = 10.0
 
 PROBE_BACKOFF = 0.5
+MIN_Z_SAMPLES = 3
 XY_PROBE_DEPTH = 1.0
+XY_PROBE_CLEARANCE = 1.0
 XY_PROBE_OFFSET = 10.0
-DWELL_TIME = 1.0 # this used to avoid klipper timing issue
+# Klipper can report a probe trigger without movement if probing starts
+# immediately after an XY approach or backoff.
+XY_PROBE_DWELL = 1.0
 
 Probes = namedtuple('Probes', ['x', 'y', 'z'])
 
@@ -42,32 +47,6 @@ class AlignemntHelper:
         self._default_x_offset = default_offsets[0]
         self._default_y_offset = default_offsets[1]
         self._default_z_offset = default_offsets[2]
-
-        self.z_samples = []
-        self.xy_samples = []
-
-    def get_z(self):
-        if len(self.z_samples) == 0:
-            raise Exception('z axis not sampled')
-        return sum(self.z_samples) / len(self.z_samples) # type: ignore
-
-    def get_xy(self):
-        if len(self.xy_samples) == 0:
-            raise Exception('xy axis not sampled')
-        x = (self.xy_samples[0] + self.xy_samples[2]) / 2.0
-        y = (self.xy_samples[1] + self.xy_samples[3]) / 2.0
-
-        # klipper apply following tranform with offsets
-        #   x = toolhead_x - offset_x
-        #   y = toolhead_y - offset_y
-        # where toolhead_x and toolhead_y are the machine coordinates
-        # so when probing, it will be the probed position
-        # and x, y will be the probe point
-        # so we need to apply the inverse transform
-        #   offset_x = toolhead_x - x = probed_x - probe_point_x
-        #   offset_y = toolhead_y - y = probed_y - probe_point_y
-
-        return (x - self.probe_point[0], y - self.probe_point[1])
 
     def tranform_to_machine_position(self, user_pos):
         return [p + o for p, o in zip(user_pos, self.tool.offset)]
@@ -99,97 +78,58 @@ class AlignemntHelper:
         if wait:
             self.toolhead.wait_moves()
 
-    def probe_xy(self):
-        # for each tool we mesure 4 points, left, front, right, back
-        results = []
-
-        # we should have z sampled already
-        z_offset = self.get_z()
-        probe_x, probe_y = self.tranform_to_machine_position([self.probe_point[0], self.probe_point[1]])
+    def probe_xy(self, z_offset, n_samples):
+        probe_x, probe_y = self.tranform_to_machine_position(self.probe_point)
         probe_z = z_offset - XY_PROBE_DEPTH
-        pos = self.toolhead.get_position()
-        probe_center = [probe_x, probe_y, probe_z, pos[3]]
+        probe_center = [probe_x, probe_y, probe_z, self.toolhead.get_position()[3]]
 
-        # raise z axis if necessary
-        if pos[2] <= z_offset:
-            self.gcode.respond_info(f'tool {self.tool_id}: raising z axis')
-            self.toolhead.manual_move([None, None, z_offset + 1.0], FAST_MOVE_SPEED_Z)
-            self.toolhead.wait_moves()
+        left = [probe_x - XY_PROBE_OFFSET, probe_y]
+        front = [probe_x, probe_y - XY_PROBE_OFFSET]
+        right = [probe_x + XY_PROBE_OFFSET, probe_y]
+        back = [probe_x, probe_y + XY_PROBE_OFFSET]
 
-        # move to first probe point (left)
-        start_pos = self.tranform_to_machine_position([self.probe_point[0] - XY_PROBE_OFFSET, self.probe_point[1]])
-        self.toolhead.manual_move(start_pos, FAST_MOVE_SPEED_XY)
+        # Enter the perimeter above the probe, then stay at probing depth.
+        # Between faces, retreat along the approach and go around the corner.
+        self.toolhead.manual_move(left, FAST_MOVE_SPEED_XY)
         self.toolhead.manual_move([None, None, probe_z], FAST_MOVE_SPEED_Z)
-        self.toolhead.wait_moves()
+        faces = (
+            ('left', self.probes.x, 0, -PROBE_BACKOFF, ()),
+            ('front', self.probes.y, 1, -PROBE_BACKOFF,
+             (left, [left[0], front[1]], front)),
+            ('right', self.probes.x, 0, PROBE_BACKOFF,
+             (front, [right[0], front[1]], right)),
+            ('back', self.probes.y, 1, PROBE_BACKOFF,
+             (right, [right[0], back[1]], back)),
+        )
+        results = {}
+        for face, probe, axis, backoff, approach in faces:
+            for waypoint in approach:
+                self.toolhead.manual_move(waypoint, FAST_MOVE_SPEED_XY)
+            self.toolhead.wait_moves()
+            self.toolhead.dwell(XY_PROBE_DWELL)
+            trigger = self.phoming.probing_move(probe, probe_center, FAST_PROBE_SPEED)
 
-        # probe left
-        self.toolhead.dwell(DWELL_TIME)
-        epos = self.phoming.probing_move(self.probes.x, probe_center, FAST_PROBE_SPEED)
-        self.toolhead.manual_move([epos[0] - PROBE_BACKOFF, None], FAST_MOVE_SPEED_XY) # back X a bit
-        self.toolhead.wait_moves()
-        self.toolhead.dwell(DWELL_TIME)
-        epos = self.phoming.probing_move(self.probes.x, probe_center, PROBE_SPEED)
-        self.gcode.respond_info(f'tool {self.tool_id}: left probed at X={epos[0]:.4f}')
-        results.append(epos[0])
+            samples = []
+            for sample in range(1, n_samples + 1):
+                retract = [None, None]
+                retract[axis] = trigger[axis] + backoff
+                self.toolhead.manual_move(retract, FAST_MOVE_SPEED_XY)
+                self.toolhead.wait_moves()
+                self.toolhead.dwell(XY_PROBE_DWELL)
+                trigger = self.phoming.probing_move(probe, probe_center, PROBE_SPEED)
+                samples.append(trigger[axis])
+                self.gcode.respond_info(
+                    f'tool {self.tool_id}: {face} sample {sample}/{n_samples} '
+                    f'triggered at {trigger[axis]:.4f}')
+            results[face] = samples
 
-        # move to next point (front)
-        self.toolhead.manual_move(start_pos, FAST_MOVE_SPEED_XY)    # return to start   ( probe_center - XY_PROBE_OFFSET,   probe_center                   )
-        start_pos[1] -= XY_PROBE_OFFSET                             # move to           ( probe_center - XY_PROBE_OFFSET,   probe_center - XY_PROBE_OFFSET )
-        self.toolhead.manual_move(start_pos, FAST_MOVE_SPEED_XY)
-        start_pos[0] += XY_PROBE_OFFSET                             # move to           ( probe_center,                     probe_center - XY_PROBE_OFFSET )
-        self.toolhead.manual_move(start_pos, FAST_MOVE_SPEED_XY)
+        # Release the final contact before restoring current and docking.
+        self.toolhead.manual_move(
+            [None, results['back'][-1] + PROBE_BACKOFF], FAST_MOVE_SPEED_XY)
         self.toolhead.wait_moves()
-
-        # probe front
-        self.toolhead.dwell(DWELL_TIME)
-        epos = self.phoming.probing_move(self.probes.y, probe_center, FAST_PROBE_SPEED)
-        self.toolhead.manual_move([None, epos[1] - PROBE_BACKOFF], FAST_MOVE_SPEED_XY) # back Y a bit
-        self.toolhead.wait_moves()
-        self.toolhead.dwell(DWELL_TIME)
-        epos = self.phoming.probing_move(self.probes.y, probe_center, PROBE_SPEED)
-        self.gcode.respond_info(f'tool {self.tool_id}: front probed at Y={epos[1]:.4f}')
-        results.append(epos[1])
-
-        # move to next point (right)
-        self.toolhead.manual_move(start_pos, FAST_MOVE_SPEED_XY)    # return to start   ( probe_center,                     probe_center - XY_PROBE_OFFSET )
-        start_pos[0] += XY_PROBE_OFFSET                             # move to           ( probe_center + XY_PROBE_OFFSET,   probe_center - XY_PROBE_OFFSET )
-        self.toolhead.manual_move(start_pos, FAST_MOVE_SPEED_XY)
-        start_pos[1] += XY_PROBE_OFFSET                             # move to           ( probe_center + XY_PROBE_OFFSET,   probe_center                   )
-        self.toolhead.manual_move(start_pos, FAST_MOVE_SPEED_XY)
-        self.toolhead.wait_moves()
-
-        # probe right
-        self.toolhead.dwell(DWELL_TIME)
-        epos = self.phoming.probing_move(self.probes.x, probe_center, FAST_PROBE_SPEED)
-        self.toolhead.manual_move([epos[0] + PROBE_BACKOFF, None], FAST_MOVE_SPEED_XY)
-        self.toolhead.wait_moves()
-        self.toolhead.dwell(DWELL_TIME)
-        epos = self.phoming.probing_move(self.probes.x, probe_center, PROBE_SPEED)
-        self.gcode.respond_info(f'tool {self.tool_id}: right probed at X={epos[0]:.4f}')
-        results.append(epos[0])
-
-        # move to next point (back)
-        self.toolhead.manual_move(start_pos, FAST_MOVE_SPEED_XY)    # return to start   ( probe_center + XY_PROBE_OFFSET,   probe_center                   )
-        start_pos[1] += XY_PROBE_OFFSET                             # move to           ( probe_center + XY_PROBE_OFFSET,   probe_center + XY_PROBE_OFFSET )
-        self.toolhead.manual_move(start_pos, FAST_MOVE_SPEED_XY)
-        start_pos[0] -= XY_PROBE_OFFSET                             # move to           ( probe_center,                     probe_center + XY_PROBE_OFFSET )
-        self.toolhead.manual_move(start_pos, FAST_MOVE_SPEED_XY)
-        self.toolhead.wait_moves()
-
-        # probe back
-        self.toolhead.dwell(DWELL_TIME)
-        epos = self.phoming.probing_move(self.probes.y, probe_center, FAST_PROBE_SPEED)
-        self.toolhead.manual_move([None, epos[1] + PROBE_BACKOFF], FAST_MOVE_SPEED_XY)
-        self.toolhead.wait_moves()
-        self.toolhead.dwell(DWELL_TIME)
-        epos = self.phoming.probing_move(self.probes.y, probe_center, PROBE_SPEED)
-        self.gcode.respond_info(f'tool {self.tool_id}: back probed at Y={epos[1]:.4f}')
-        results.append(epos[1])
-
-        self.xy_samples = results
         return results
 
-    def probe_z(self, n_samples: int = 3):
+    def probe_z(self, n_samples):
         # toolhead position is the machine position in RRF
         probe_tgt = self.tranform_to_machine_position([self.probe_point[0], self.probe_point[1], -DEFAULT_Z_OFFSET - 1.0])
         logging.info(f'tool {self.tool_id}: probing z from location {probe_tgt}')
@@ -197,29 +137,30 @@ class AlignemntHelper:
         pos = self.toolhead.get_position()
         probe_tgt.append(pos[3]) # probing_move requires 4th axis
 
-        def _do_probe(probe_sp, lift_sp):
-            epos = self.phoming.probing_move(self.probes.z, probe_tgt, probe_sp)
-            result_z = epos[2]
-            self.toolhead.manual_move([None, None, result_z + PROBE_BACKOFF], lift_sp)
+        def lift_to(z):
+            self.toolhead.manual_move([None, None, z], FAST_MOVE_SPEED_Z)
             self.toolhead.wait_moves()
-            return result_z
 
         # move to probe point fast
         self.toolhead.manual_move([probe_tgt[0], probe_tgt[1]], FAST_MOVE_SPEED_XY)
 
         # establish z axis position
         self.gcode.respond_info(f'tool {self.tool_id}: establishing z axis position')
-        _do_probe(FAST_PROBE_SPEED, FAST_MOVE_SPEED_Z)
+        trigger = self.phoming.probing_move(self.probes.z, probe_tgt, FAST_PROBE_SPEED)
+        lift_to(trigger[2] + PROBE_BACKOFF)
 
-        # probe z axis
-        self.z_samples = []
-        for i in range(n_samples):
-            self.gcode.respond_info(f'tool {self.tool_id}: probing z axis, sample {i+1}/{n_samples}')
-            z_result = _do_probe(PROBE_SPEED, FAST_MOVE_SPEED_Z)
-            self.gcode.respond_info(f'tool {self.tool_id}: z axis triggered at {z_result:.4f}')
-            self.z_samples.append(z_result)
-
-        return self.z_samples
+        samples = []
+        for sample in range(1, n_samples + 1):
+            trigger = self.phoming.probing_move(self.probes.z, probe_tgt, PROBE_SPEED)
+            samples.append(trigger[2])
+            self.gcode.respond_info(
+                f'tool {self.tool_id}: Z sample {sample}/{n_samples} '
+                f'triggered at {trigger[2]:.4f}')
+            if sample < n_samples:
+                lift_to(trigger[2] + PROBE_BACKOFF)
+        # The next move may travel laterally to the first XY face or to the dock.
+        lift_to(max(samples) + XY_PROBE_CLEARANCE)
+        return samples
 
 class Alignment:
     TMC_STEPPERS = re.compile(r'tmc[0-9]+ (stepper_[xyz](?:\d+)?)$')
@@ -303,7 +244,7 @@ class Alignment:
                     'G4 P600\n'
                 )
 
-    cmd_KTCC_ALIGN_TOOLS_help = "aligns mutiple tools"
+    cmd_KTCC_ALIGN_TOOLS_help = "Align tool offsets using the alignment probe"
     def cmd_KTCC_ALIGN_TOOLS(self, gcmd):
         tools_to_probe_str = gcmd.get('TOOLS', None)
         if tools_to_probe_str is not None:
@@ -318,10 +259,15 @@ class Alignment:
         probe_point_str = gcmd.get('PROBE_POINT', None)
         if probe_point_str is None:
             raise gcmd.error("missing probe point")
-        probe_point = tuple(float(p) for p in probe_point_str.split(','))
-        if len(probe_point) != 2:
+        try:
+            probe_point = tuple(float(p) for p in probe_point_str.split(','))
+        except ValueError:
+            raise gcmd.error("invalid probe point")
+        if len(probe_point) != 2 or not all(map(math.isfinite, probe_point)):
             raise gcmd.error("invalid probe point")
         tolerance = gcmd.get_float('TOLERANCE', 0.02, minval=0.0)
+        if not math.isfinite(tolerance):
+            raise gcmd.error("TOLERANCE must be finite")
         save_it = gcmd.get_int('SAVE', 0)
 
         # check if we have homed all axes
@@ -361,46 +307,51 @@ class Alignment:
             for tool_id in tools_to_probe:
                 for t in range(n_retries):
                     ktcclog.info(f'aligning tool {tool_id} for {t+1}/{n_retries}')
-                    samples = []
-                    for i in range(n_samples):
-                        self.gcode.respond_info(f'probing tool {tool_id}, sample {i+1}/{n_samples}')
-                        helper = AlignemntHelper(tool_id, probe_point, self.probes, self.printer)
+                    helper = AlignemntHelper(
+                        tool_id, probe_point, self.probes, self.printer)
+                    helper.prepare()
+                    xy_samples = {}
+                    # Suspend statistics saves while probing to avoid timing interference.
+                    with self.lower_stepper_current(), ktcclog.disable_save():
+                        z_samples = helper.probe_z(max(n_samples, MIN_Z_SAMPLES))
+                        z_avg = fmean(z_samples)
+                        spreads = {'Z': max(z_samples) - min(z_samples)}
+                        if spreads['Z'] <= tolerance:
+                            xy_samples = helper.probe_xy(z_avg, n_samples)
+                    helper.finish()
 
-                        helper.prepare()
-                        # ktcc log will mesh up the probe results
-                        with self.lower_stepper_current(), ktcclog.disable_save():
-                            helper.probe_z(3)
-                            helper.probe_xy()
-                        helper.finish()
+                    spreads.update({
+                        face: max(samples) - min(samples)
+                        for face, samples in xy_samples.items()
+                    })
+                    spread_report = ', '.join(
+                        f'{face}={spread:.6f}' for face, spread in spreads.items())
+                    self.gcode.respond_info(
+                        f'tool {tool_id}: probe spread in mm ({spread_report})')
+                    if any(spread > tolerance for spread in spreads.values()):
+                        if t + 1 < n_retries:
+                            self.gcode.respond_info(
+                                f'tool {tool_id}: probe spread exceeded tolerance, retrying')
+                        continue
 
-                        x, y = helper.get_xy()
-                        z = helper.get_z()
-
-                        self.gcode.respond_info(f'tool {tool_id}: sample {i+1}/{n_samples}: x={x:.4f}, y={y:.4f}, z={z:.4f}')
-                        samples.append((x, y, z))
-
-                    # calculate average
-                    x_avg = sum([s[0] for s in samples]) / len(samples)
-                    y_avg = sum([s[1] for s in samples]) / len(samples)
-                    z_avg = sum([s[2] for s in samples]) / len(samples)
-                    # calculate mean absolute deviation
-                    x_mad = sum([abs(s[0] - x_avg) for s in samples]) / len(samples)
-                    y_mad = sum([abs(s[1] - y_avg) for s in samples]) / len(samples)
-                    z_mad = sum([abs(s[2] - z_avg) for s in samples]) / len(samples)
-                    # print out results
-                    self.gcode.respond_info(f'tool {tool_id}: x={x_avg:.4f}, y={y_avg:.4f}, z={z_avg:.4f} (x_mad={x_mad:.6f}, y_mad={y_mad:.6f}, z_mad={z_mad:.6f})')
-
-                    # check if we are within tolerance
-                    if x_mad <= tolerance and y_mad <= tolerance and z_mad <= tolerance:
-                        self.gcode.respond_info(f'tool {tool_id}: alignment successful')
-                        self.gcode.run_script_from_command(f'SET_TOOL_OFFSET TOOL={tool_id} X={x_avg:.4f} Y={y_avg:.4f} Z={z_avg:.4f}')
-                        if save_it:
-                            self.gcode.run_script_from_command(f'KTCC_SAVE_TOOL_OFFSET TOOL={tool_id}')
-                        break
-                    else:
-                        self.gcode.respond_info(f'tool {tool_id}: alignment failed, retrying')
+                    # Convert the machine-coordinate center to a tool offset.
+                    x_avg = fmean((fmean(xy_samples['left']),
+                                   fmean(xy_samples['right']))) - probe_point[0]
+                    y_avg = fmean((fmean(xy_samples['front']),
+                                   fmean(xy_samples['back']))) - probe_point[1]
+                    self.gcode.respond_info(
+                        f'tool {tool_id}: alignment successful '
+                        f'X={x_avg:.4f} Y={y_avg:.4f} Z={z_avg:.4f}')
+                    self.gcode.run_script_from_command(
+                        f'SET_TOOL_OFFSET TOOL={tool_id} '
+                        f'X={x_avg:.4f} Y={y_avg:.4f} Z={z_avg:.4f}')
+                    if save_it:
+                        self.gcode.run_script_from_command(f'KTCC_SAVE_TOOL_OFFSET TOOL={tool_id}')
+                    break
                 else:
-                    raise gcmd.error(f'tool {tool_id}: alignment failed')
+                    raise gcmd.error(
+                        f'tool {tool_id}: alignment failed, probe spread exceeded '
+                        f'{tolerance:.6f} mm ({spread_report})')
 
 
 def load_config(config):
